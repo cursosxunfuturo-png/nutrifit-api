@@ -16,10 +16,7 @@ DATA_URLS = {
 
 _cached_data = {}
 _last_update = None
-
-class IngredienteInput(BaseModel):
-    nombre: str
-    cantidad: float
+_loading = False
 
 def normalizar_texto(texto: str) -> str:
     texto = texto.lower().strip()
@@ -48,28 +45,57 @@ def buscar_similar(nombre_buscado: str, productos: dict) -> List[dict]:
     return coincidencias
 
 def cargar_base_datos_sync():
-    global _cached_data, _last_update
+    """Carga los datos de EasyCompra. Se ejecuta una vez al inicio."""
+    global _cached_data, _last_update, _loading
+    
+    # Si ya cargamos hace menos de 1 hora, reutilizamos
     if _cached_data and _last_update:
         if (datetime.utcnow() - _last_update).total_seconds() < 3600:
-            return _cached_data
+            return True
     
+    if _loading:
+        return False
+    
+    _loading = True
     base = {}
-    with httpx.Client(timeout=30.0) as client:
+    
+    print("🔄 Iniciando descarga de EasyCompra...")
+    
+    with httpx.Client(timeout=60.0, follow_redirects=True) as client:
         for supermarket, url in DATA_URLS.items():
             try:
+                print(f"  ⬇️ Descargando {supermarket}...")
                 response = client.get(url)
+                response.raise_for_status()
                 products = response.json()
                 base[supermarket] = {}
+                count = 0
                 for p in products:
                     name = p.get("name", "").lower().strip()
                     if name:
                         base[supermarket][name] = p
+                        count += 1
+                print(f"  ✅ {supermarket}: {count} productos cargados")
+            except httpx.TimeoutException:
+                print(f"  ❌ Timeout descargando {supermarket}")
+            except httpx.HTTPError as e:
+                print(f"  ❌ Error {supermarket}: {e}")
             except Exception as e:
-                print(f"Error cargando {supermarket}: {e}")
+                print(f"  ❌ Error inesperado {supermarket}: {e}")
     
     _cached_data = base
     _last_update = datetime.utcnow()
-    return base
+    _loading = False
+    
+    total = sum(len(v) for v in base.values())
+    print(f"🎉 Descarga completa: {total} productos en total")
+    return True
+
+@app.on_event("startup")
+def startup_event():
+    """Se ejecuta cuando el servidor arranca"""
+    print("🚀 Nutrifit Price API arrancando...")
+    cargar_base_datos_sync()
 
 @app.get("/")
 def raiz():
@@ -89,13 +115,16 @@ def estado():
 
 @app.post("/buscar-precios")
 def buscar_precios(input_data: dict):
+    # Forzar recarga si no hay datos
+    if not _cached_data:
+        cargar_base_datos_sync()
+    
     ingredientes = input_data.get("ingredientes", [])
     supermercados_filtro = input_data.get("supermercados", list(DATA_URLS.keys()))
     
     if not supermercados_filtro:
         supermercados_filtro = list(DATA_URLS.keys())
     
-    base = cargar_base_datos_sync()
     resultados = []
     
     for ing in ingredientes:
@@ -104,9 +133,9 @@ def buscar_precios(input_data: dict):
         mejores_precios = []
         
         for supermarket in supermercados_filtro:
-            if supermarket not in base:
+            if supermarket not in _cached_data:
                 continue
-            productos = base[supermarket]
+            productos = _cached_data[supermarket]
             coincidencias = buscar_similar(nombre, productos)
             if coincidencias:
                 mejor = coincidencias[0]
